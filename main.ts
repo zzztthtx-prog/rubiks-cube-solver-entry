@@ -7,7 +7,8 @@
 // in the half-turn metric, as short as the deterministic work budget allows.
 //
 // Method: classic two-phase search over coordinates with pruning tables built
-// at startup, plus an inverse-cube pass and a move-sequence reducer. All
+// at startup, run along all three axes (the cube conjugated by whole-cube
+// rotations) and on the inverse cube, plus a move-sequence reducer. All
 // budgets are counted in search nodes, never in wall-clock time, so two runs
 // on the same input write byte-identical output.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -108,6 +109,69 @@ function invertCube(c) {
 const invertMove = (mv) => (mv % 3 === 1 ? mv : mv + (mv % 3 === 0 ? 2 : -2));
 const invertSeq = (seq) => seq.slice().reverse().map(invertMove);
 const moveName = (mv) => FACES[(mv / 3) | 0] + ['', '2', "'"][mv % 3];
+
+// ---------------------------------------------------------------------------
+// Whole-cube rotations, for searching the two-phase decomposition along all
+// three axes. A rotation is a rigid motion of the cube in space: it permutes
+// the 54 facelets (positions and normals transformed by a signed permutation
+// matrix) and, to keep the facelet string in canonical form, renames the
+// colours so the centres read U R F D L B again. The rotated string names the
+// conjugate cube R C R^-1, so a solution of the rotated cube, with every move
+// relabelled by the inverse rotation (same power, new face), solves C.
+// The per-face sticker frames below are read off the CORNER_FACELET and
+// EDGE_FACELET tables above: sticker (row, col) of a face sits at the given
+// [x, y, z] with x = +R, y = +U, z = +F.
+// ---------------------------------------------------------------------------
+const FACE_NORMAL = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+function stickerPos(face, r, c) {
+  switch (face) {
+    case 0: return [c - 1, 1, r - 1];        // U
+    case 1: return [1, 1 - r, 1 - c];        // R
+    case 2: return [c - 1, 1 - r, 1];        // F
+    case 3: return [c - 1, -1, 1 - r];       // D
+    case 4: return [-1, 1 - r, c - 1];       // L
+    default: return [1 - c, 1 - r, -1];      // B
+  }
+}
+const SOLVED_STR = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
+
+function buildOrient(rot, rotInv) {
+  const posOf = [], norOf = [];
+  for (let f = 0; f < 6; f++) for (let n = 0; n < 9; n++) {
+    posOf.push(stickerPos(f, (n / 3) | 0, n % 3));
+    norOf.push(FACE_NORMAL[f]);
+  }
+  const indexOf = new Map();
+  posOf.forEach((p, i) => indexOf.set(p.join(',') + '|' + norOf[i].join(','), i));
+  const perm = new Array(54);
+  for (let i = 0; i < 54; i++) perm[i] = indexOf.get(rot(posOf[i]).join(',') + '|' + rot(norOf[i]).join(','));
+  const rotSolved = new Array(54);
+  for (let i = 0; i < 54; i++) rotSolved[perm[i]] = SOLVED_STR[i];
+  // The centre now at face f shows the colour that used to name another face;
+  // rename that colour to f so the string is canonical again.
+  const renameCh = {};
+  for (let f = 0; f < 6; f++) renameCh[rotSolved[9 * f + 4]] = FACES[f];
+  const apply = (s) => {
+    const t = new Array(54);
+    for (let i = 0; i < 54; i++) t[perm[i]] = renameCh[s[i]];
+    return t.join('');
+  };
+  // A move of face f' in the rotated frame turns the layer of the original
+  // face whose normal the inverse rotation sends to f''s normal.
+  const moveMap = new Array(18);
+  for (let mv = 0; mv < 18; mv++) {
+    const n = rotInv(FACE_NORMAL[(mv / 3) | 0]);
+    let g = 0;
+    for (let f = 0; f < 6; f++) if (FACE_NORMAL[f].join(',') === n.join(',')) g = f;
+    moveMap[mv] = g * 3 + (mv % 3);
+  }
+  return { apply, moveMap };
+}
+const ORIENTS = [
+  { apply: (s) => s, moveMap: Array.from({ length: 18 }, (_, i) => i) },
+  buildOrient(([x, y, z]) => [y, -x, z], ([x, y, z]) => [-y, x, z]), // UD axis -> RL axis
+  buildOrient(([x, y, z]) => [x, z, -y], ([x, y, z]) => [x, -z, y]), // UD axis -> FB axis
+];
 
 // ---------------------------------------------------------------------------
 // Coordinates. Phase 1: twist (3^7), flip (2^11), slicePos (C(12,4), the set of
@@ -249,14 +313,22 @@ function initTables() {
 let nodeCount = 0;
 let nodeBudget = Infinity;
 const outOfBudget = () => nodeCount > nodeBudget;
+let leafCap = Infinity;
+let leafEnd = Infinity;
+let sliceEnd = Infinity;
+let sliceCut = false;
+let leafAborted = false;
 
 const path1 = new Int32Array(24);
 const path2 = new Int32Array(24);
 
 function dfsPhase2(cp, ep, sp, depth, prevFace, len2) {
-  // returns solution length in phase 2, or -1
+  // returns solution length in phase 2, -1 on failure, -2 when the per-leaf
+  // probe cap ran out (the caller may try another phase-1 leaf)
   nodeCount++;
   if (outOfBudget()) return -1;
+  if (nodeCount > sliceEnd) { sliceCut = true; return -1; }
+  if (nodeCount > leafEnd) { leafAborted = true; return -2; }
   const h = Math.max(pruneCS[cp * 24 + sp], pruneES[ep * 24 + sp]);
   if (h > depth) return -1;
   if (h === 0) return len2;
@@ -268,7 +340,8 @@ function dfsPhase2(cp, ep, sp, depth, prevFace, len2) {
     path2[len2] = mv;
     const r = dfsPhase2(cpermMove[cp * 18 + mv], epermMove[ep * 18 + mv], spermMove[sp * 18 + mv], depth - 1, face, len2 + 1);
     if (r >= 0) return r;
-    if (outOfBudget()) return -1;
+    if (r === -2) return -2;
+    if (outOfBudget() || sliceCut) return -1;
   }
   return -1;
 }
@@ -279,6 +352,7 @@ function dfsPhase2(cp, ep, sp, depth, prevFace, len2) {
 function dfsPhase1(cube, tw, fl, sl, d1, depthLeft, prevFace, limit2) {
   nodeCount++;
   if (outOfBudget()) return -1;
+  if (nodeCount > sliceEnd) { sliceCut = true; return -1; }
   const h = Math.max(pruneTS[tw * 495 + sl], pruneFS[fl * 495 + sl]);
   if (h > depthLeft) return -1;
   if (depthLeft === 0) {
@@ -290,7 +364,9 @@ function dfsPhase1(cube, tw, fl, sl, d1, depthLeft, prevFace, limit2) {
     const cp2 = permRank(arr[0]);
     const ep2 = permRank(arr[2].slice(0, 8));
     const sp2 = permRank(arr[2].slice(8).map((x) => x - 8));
+    leafEnd = nodeCount + leafCap;
     const r = dfsPhase2(cp2, ep2, sp2, limit2, -1, 0);
+    leafEnd = Infinity;
     return r >= 0 ? d1 + r : -1;
   }
   const used = d1 - depthLeft;
@@ -301,7 +377,7 @@ function dfsPhase1(cube, tw, fl, sl, d1, depthLeft, prevFace, limit2) {
     path1[used] = mv;
     const r = dfsPhase1(cube, twistMove[tw * 18 + mv], flipMove[fl * 18 + mv], sliceMove[sl * 18 + mv], d1, depthLeft - 1, face, limit2);
     if (r >= 0) return r;
-    if (outOfBudget()) return -1;
+    if (outOfBudget() || sliceCut) return -1;
   }
   return -1;
 }
@@ -320,27 +396,6 @@ function solveFirst(cube, maxLen) {
       return sol;
     }
     if (outOfBudget()) return null;
-  }
-  return null;
-}
-
-// Find a solution of total length at most maxLen for the cubie cube, or null,
-// by iterative deepening over the total length. Deterministic: effort is
-// bounded by nodeBudget (shared counter).
-function solveBounded(cube, maxLen) {
-  const tw = twistOf(cube.co), fl = flipOf(cube.eo), sl = slicePosOf(cube.ep);
-  const h1 = Math.max(pruneTS[tw * 495 + sl], pruneFS[fl * 495 + sl]);
-  for (let total = h1; total <= maxLen; total++) {
-    for (let d1 = h1; d1 <= Math.min(total, 12); d1++) {
-      const r = dfsPhase1(cube, tw, fl, sl, d1, d1, -1, total - d1);
-      if (r >= 0) {
-        const sol = [];
-        for (let i = 0; i < d1; i++) sol.push(path1[i]);
-        for (let i = 0; i < r - d1; i++) sol.push(path2[i]);
-        return sol;
-      }
-      if (outOfBudget()) return null;
-    }
   }
   return null;
 }
@@ -380,41 +435,94 @@ function reduceSeq(seq) {
   return s;
 }
 
-// Solve one cube: quick pass for a first solution, then improvement passes
-// with a fixed node budget, on both the cube and its inverse.
-function solveCube(cube, budget) {
+// Solve one instance given its three axis frames (the cube conjugated by each
+// whole-cube rotation, with the move relabelling back to the original frame).
+// A quick first solution comes from the UD frame; then improvement rounds run
+// probeSweep at bound bestLen - 1 over a ladder of (leaf cap, slice size)
+// rungs, cheapest first, and any hit tightens the bound for everyone. All
+// frames share one node budget, so the whole search stays deterministic.
+
+// One improvement sweep at total bound B: d1-major over all six (frame,
+// direction) targets, each (target, d1) slice allotted sliceSize nodes and
+// each phase-2 leaf capped at cap nodes. Returns { seq, target } with the
+// sequence still in the target's frame, or null.
+function probeSweep(frames, B, cap, sliceSize, done) {
+  const targets = [];
+  for (const fr of frames) for (const inv of [false, true]) {
+    const cube = inv ? fr.inv : fr.cube;
+    const tw = twistOf(cube.co), fl = flipOf(cube.eo), sl = slicePosOf(cube.ep);
+    const h1 = Math.max(pruneTS[tw * 495 + sl], pruneFS[fl * 495 + sl]);
+    targets.push({ fr, inv, cube, tw, fl, sl, h1 });
+  }
+  const savedCap = leafCap;
+  leafCap = cap;
+  try {
+    for (let d1 = 0; d1 <= 12 && d1 <= B; d1++) {
+      for (let ti = 0; ti < targets.length; ti++) {
+        const t = targets[ti];
+        if (d1 < t.h1) continue;
+        const key = ti * 16 + d1;
+        if (done.has(key)) continue;
+        if (outOfBudget()) return null;
+        sliceCut = false;
+        leafAborted = false;
+        sliceEnd = nodeCount + sliceSize;
+        const r = dfsPhase1(t.cube, t.tw, t.fl, t.sl, d1, d1, -1, B - d1);
+        sliceEnd = Infinity;
+        if (!sliceCut && !leafAborted) done.add(key);
+        if (r >= 0) {
+          const seq = [];
+          for (let i = 0; i < d1; i++) seq.push(path1[i]);
+          for (let i = 0; i < r - d1; i++) seq.push(path2[i]);
+          return { seq, target: t };
+        }
+      }
+    }
+    return null;
+  } finally {
+    leafCap = savedCap;
+    sliceEnd = Infinity;
+    sliceCut = false;
+  }
+}
+
+// (phase-2 leaf cap, per-slice node allotment) rungs, cheapest first. A slice
+// that finishes inside its allotment with no leaf ever capped is marked done
+// for this bound: higher rungs would replay it identically.
+const LADDER = [[40000, 250000], [400000, 2000000], [2000000, 8000000]];
+
+function solveInstance(frames, budget) {
   nodeCount = 0;
   nodeBudget = budget;
-  let best = solveFirst(cube, 22);
-  if (best === null) return null;
-  best = reduceSeq(best);
-  let bestLen = best.length;
-  const inv = invertCube(cube);
-  const invFirst = solveFirst(inv, bestLen - 1);
-  if (invFirst !== null) {
-    const cand = reduceSeq(invertSeq(invFirst));
-    if (cand.length < bestLen) { best = cand; bestLen = cand.length; }
-  }
-  // Improvement: alternate orientations, asking for strictly shorter totals.
-  while (!outOfBudget() && bestLen > 1) {
-    const before = nodeCount;
-    let cand = solveBounded(cube, bestLen - 1);
-    if (cand !== null) {
-      cand = reduceSeq(cand);
-      if (cand.length < bestLen) { best = cand; bestLen = cand.length; continue; }
-    }
+  // Reset every piece of shared search state: a stale sliceCut from a
+  // previous instance would otherwise make each dfs level abandon its move
+  // loop after the first child and collapse the whole search.
+  sliceEnd = Infinity;
+  leafEnd = Infinity;
+  leafCap = Infinity;
+  sliceCut = false;
+  leafAborted = false;
+  let best = null, bestLen = Infinity;
+  const consider = (seq, frame) => {
+    const red = reduceSeq(seq.map((mv) => frame.moveMap[mv]));
+    if (red.length < bestLen) { best = red; bestLen = red.length; return true; }
+    return false;
+  };
+  for (const fr of frames) {
+    const s = solveFirst(fr.cube, 22);
+    if (s !== null) { consider(s, fr); break; }
     if (outOfBudget()) break;
-    cand = solveBounded(inv, bestLen - 1);
-    if (cand !== null) {
-      cand = reduceSeq(invertSeq(cand));
-      if (cand.length < bestLen) { best = cand; bestLen = cand.length; continue; }
+  }
+  if (best === null) return null;
+  while (!outOfBudget() && bestLen > 1) {
+    let hit = null;
+    const done = new Set();
+    for (const [cap, slice] of LADDER) {
+      hit = probeSweep(frames, bestLen - 1, cap, slice, done);
+      if (hit || outOfBudget()) break;
     }
-    if (nodeCount === before) break;
-    // If a full round made no progress and spent the budget, stop; if it spent
-    // little (search exhausted below this length), a shorter length is
-    // impossible for this orientation pair at this bound: still, shorter
-    // bounds were just proved impossible only if the searches completed.
-    if (!outOfBudget()) break; // both searches completed with no shorter solution
+    if (!hit) break;
+    consider(hit.target.inv ? invertSeq(hit.seq) : hit.seq, hit.target.fr);
   }
   return best;
 }
@@ -423,12 +531,15 @@ function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   initTables();
-  const BUDGET_PER_CUBE = 4_000_000;
+  const BUDGET_PER_CUBE = 36_000_000;
   for (const id of readdirSync(I).sort()) {
     const text = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-    const cube = fromFacelets(text);
-    if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-    const sol = solveCube(cube, BUDGET_PER_CUBE);
+    const frames = ORIENTS.map((o) => {
+      const c = fromFacelets(o.apply(text));
+      if (c === null) throw new Error(`${id}/cube.txt names no cube`);
+      return { cube: c, inv: invertCube(c), moveMap: o.moveMap };
+    });
+    const sol = solveInstance(frames, BUDGET_PER_CUBE);
     if (sol === null) throw new Error(`no solution found for ${id}`);
     mkdirSync(join(O, id), { recursive: true });
     writeFileSync(join(O, id, 'solution.txt'), sol.map(moveName).join(' ') + '\n');
@@ -438,4 +549,4 @@ function main() {
 const RUN_AS_MAIN = process.argv[1] && /main\.ts$/.test(process.argv[1]);
 if (RUN_AS_MAIN) main();
 
-export { fromFacelets, invertCube, invertSeq, reduceSeq, applyMove, initTables, solveCube, moveName, twistOf, flipOf, slicePosOf, permRank, permUnrank, sliceRep, twistRep, flipRep };
+export { fromFacelets, invertCube, invertSeq, reduceSeq, applyMove, initTables, solveInstance, ORIENTS, moveName, twistOf, flipOf, slicePosOf, permRank, permUnrank, sliceRep, twistRep, flipRep };
